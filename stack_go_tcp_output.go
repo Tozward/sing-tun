@@ -774,7 +774,7 @@ func (c *GoConn) transmitFrame(segment *goSegment) error {
 	if c.blockedValid && c.blockedFrame != nil && segment.offset == c.blockedSegment.offset && segment.length == c.blockedSegment.length {
 		frame, meta = c.blockedFrame, c.blockedMeta
 	} else {
-		offload := (segment.gsoSize > 0 && c.engine.platformIO.transmitSegmentOffload()) || c.engine.platformIO.transmitChecksumOffload()
+		offload := segment.gsoSize > 0 || c.engine.platformIO.transmitChecksumOffload()
 		buffer, payload, contiguous := c.transmitStore.leadingRun(segment.offset, segment.length)
 		if contiguous && buffer.Start() >= c.FrontHeadroom() {
 			var packet []byte

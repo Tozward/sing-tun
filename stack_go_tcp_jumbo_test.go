@@ -415,6 +415,7 @@ func TestGoWriteVectorConcurrentCallsDoNotInterleave(t *testing.T) {
 // Exercise real transmitLoop decisions: a large plain local frame is not GSO,
 // including when a device supports checksum offload without segmentation.
 func TestGoLocalJumboOffloadCapabilities(t *testing.T) {
+	t.Run("revoked_memory", testGoTransmitOffloadRevocation)
 	for _, ipv6 := range []bool{false, true} {
 		for _, timestamps := range []bool{false, true} {
 			for _, mode := range []string{"plain", "checksum", "segmentation"} {
@@ -465,6 +466,98 @@ func TestGoLocalJumboOffloadCapabilities(t *testing.T) {
 						}
 					})
 				}
+			}
+		}
+	}
+}
+
+// Revoke the memory device's offload immediately after the transmitter selects
+// an offloaded frame. Its writer must retain the frame's original GSO metadata
+// and perform software TCP segmentation, rather than emit IP fragments.
+type revokeTransmitOffloadIO struct {
+	goPlatformIO
+	tun *MemoryTun
+}
+
+func (p *revokeTransmitOffloadIO) transmitSegmentOffload() bool {
+	supported := p.goPlatformIO.transmitSegmentOffload()
+	if supported {
+		p.tun.SetOffload(false, false, false)
+	}
+	return supported
+}
+
+func testGoTransmitOffloadRevocation(t *testing.T) {
+	for _, ipv6 := range []bool{false, true} {
+		for _, timestamps := range []bool{false, true} {
+			for _, writer := range []string{"vector", "buffer"} {
+				t.Run(fmt.Sprintf("ipv6=%v/ts=%v/%s", ipv6, timestamps, writer), func(t *testing.T) {
+					conn, _ := newLocalJumboTestConn(t, ipv6, timestamps)
+					packets := make(chan []byte, 64)
+					device := NewMemoryTun(MemoryTunOptions{
+						MTU: 1500, VirtioNetHeader: true,
+						ChecksumOffload: true, TCPSegmentationOffload: true,
+						Outbound: func(buffers []*buf.Buffer) {
+							for _, buffer := range buffers {
+								packets <- bytes.Clone(buffer.From(goVirtioHeaderLength))
+								buffer.Release()
+							}
+						},
+					})
+					t.Cleanup(func() { device.Close() })
+					device.attached.Store(true)
+					memoryIO := &goMemoryIO{stack: conn.engine.stack, tun: device}
+					conn.engine.platformIO = &revokeTransmitOffloadIO{goPlatformIO: memoryIO, tun: device}
+					// Memory devices do not qualify for the plain native TUN extension.
+					conn.localJumbo = false
+					payload := kernelPayload(48<<10, 119)
+					if writer == "vector" {
+						if n, err := conn.WriteVector([][]byte{payload[:8191], payload[8191:]}); err != nil || n != len(payload) {
+							t.Fatalf("write: %d %v", n, err)
+						}
+					} else {
+						buffer := buf.NewSize(conn.FrontHeadroom() + len(payload))
+						buffer.Resize(conn.FrontHeadroom(), 0)
+						common.Must1(buffer.Write(payload))
+						if err := conn.WriteBuffer(buffer); err != nil {
+							t.Fatal(err)
+						}
+					}
+					conn.engine.transmitOnEngine(conn, 0)
+					if device.offload.Load() != 0 {
+						t.Fatal("test did not revoke the selected frame's offload")
+					}
+					var actual []byte
+					count := 0
+					deadline := time.NewTimer(time.Second)
+					defer deadline.Stop()
+					for len(actual) < len(payload) {
+						select {
+						case packet := <-packets:
+							parsed, valid := parseForwardPacket(packet)
+							if !valid || !goValidateTransportChecksum(&parsed) {
+								t.Fatal("revoked offload produced an IP fragment or invalid TCP checksum")
+							}
+							tcp := header.TCP(parsed.transport)
+							if len(tcp.Payload()) > int(conn.effectiveMSS.Load()) || len(packet) > device.MTU() {
+								t.Fatalf("software TCP segment exceeded MSS/MTU: payload=%d packet=%d", len(tcp.Payload()), len(packet))
+							}
+							if !ipv6 && !header.IPv4(packet).IsChecksumValid() {
+								t.Fatal("invalid software IPv4 checksum")
+							}
+							if tcp.SequenceNumber() != conn.sendISN+1+uint32(len(actual)) {
+								t.Fatal("software TCP segments arrived out of order")
+							}
+							actual = append(actual, tcp.Payload()...)
+							count++
+						case <-deadline.C:
+							t.Fatalf("software TCP segmentation stalled after %d bytes", len(actual))
+						}
+					}
+					if count < 2 || !bytes.Equal(actual, payload) {
+						t.Fatal("software TCP segmentation lost or reordered output")
+					}
+				})
 			}
 		}
 	}

@@ -289,3 +289,21 @@ recovery, resource and descriptor behavior. Android's normal policy routing
 prevented the first standalone fixture setup; those failed attempts are retained
 and are not passing checks. This entry does not authorize a stable app release
 before the final core, APK, CI and device acceptance gates pass.
+
+### Final capability-revocation correction — 2026-12-02
+
+The final implementation restores upstream's transmitFrame offload expression.
+The producer's actual-segmentation guard already prevents plain/checksum-only
+local jumbo from acquiring gsoSize. Rechecking capabilities during frame building
+was redundant and changed the public MemoryTun.SetOffload revocation contract:
+revocation between frame selection and construction discarded GSO metadata,
+causing MemoryIO to emit IP fragments instead of software TCP segments. Linux
+native capabilities do not have this revocation path; this does not establish
+that the old published Android application had the defect.
+
+Eight deterministic revoked-memory cases use the real MemoryIO.enqueue writer
+and verify TCP segmentation, MSS/MTU bounds, software checksums, sequence and
+payload order. All pass with Go1.27.4 race detection three times. An overlay
+restoring only the extra capability recheck fails all eight cases on the IP
+fragment/checksum assertion. Blocked retries continue preserving frame metadata.
+This retires that experimental extra hunk while retaining the producer guard.
