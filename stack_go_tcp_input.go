@@ -656,7 +656,7 @@ func (e *goEngine) deliverInOrder(conn *GoConn, data []byte) {
 		conn.publishReceiveWindow()
 		return
 	}
-	if conn.splice != nil {
+	if conn.splice != nil && !conn.splice.downloadOnly {
 		e.spliceDeliver(conn, data)
 		return
 	}
@@ -996,6 +996,15 @@ func (e *goEngine) handleCloseRequest(conn *GoConn) {
 		e.detachConn(conn, net.ErrClosed, goDeathImmediate)
 		return
 	}
+	if !abort && e.closeDirectionalWrite(conn) {
+		conn.finPending = true
+		e.maybeSendFin(conn)
+		if !conn.dead {
+			e.armKeepalive(conn)
+			e.rearmTimer(conn)
+		}
+		return
+	}
 	if abort || conn.splice != nil {
 		e.sendReset(conn)
 		e.detachConn(conn, net.ErrClosed, goDeathAbortLinger)
@@ -1011,6 +1020,7 @@ func (e *goEngine) handleCloseRequest(conn *GoConn) {
 }
 
 func (e *goEngine) handleReadShut(conn *GoConn) {
+	e.closeDirectionalRead(conn)
 	if conn.dead {
 		return
 	}
@@ -1339,7 +1349,12 @@ func (e *goEngine) detachConn(conn *GoConn, err error, class uint8) {
 	conn.access.Unlock()
 	conn.deathClass = class
 	conn.state = goTCPClosed
-	if class == goDeathFinLinger && conn.splice != nil && !conn.splice.uploadClosed {
+	if class == goDeathFinLinger {
+		// A handoff accepted before the final TCP ACK still owns buffered upload
+		// bytes. Engage it before deciding whether native receive storage can die.
+		e.handleDirectionalSpliceEngage(conn)
+	}
+	if class == goDeathFinLinger && conn.splice != nil && !conn.splice.downloadOnly && !conn.splice.uploadClosed {
 		e.spliceMarkDirty(conn)
 	} else {
 		e.spliceDetach(conn, err)

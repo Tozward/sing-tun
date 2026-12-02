@@ -79,7 +79,7 @@ func (c *GoConn) WriteBuffer(buffer *buf.Buffer) error {
 func (c *GoConn) enterWriter() bool {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.dead || c.spliced || c.splicePending != nil {
+	if c.dead || c.writeShut || (c.spliced && c.directionalSplice == nil) || c.splicePending != nil {
 		return false
 	}
 	c.writing = true
@@ -553,7 +553,8 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 			}
 			break
 		}
-		length = c.frameLength(length, mss, c.engine.platformIO.transmitSegmentOffload())
+		segmentOffload := c.engine.platformIO.transmitSegmentOffload()
+		length = c.frameLength(length, mss, segmentOffload)
 		var now int64
 		if paced {
 			now = int64(time.Since(c.engine.epoch))
@@ -570,7 +571,9 @@ func (c *GoConn) transmitLoop(transmitter bool, budget int) (int, goTransmitResu
 		written += length
 		sent := c.sentTail.Load()
 		segment := goSegment{offset: sent, length: length, flags: header.TCPFlagAck | header.TCPFlagPsh}
-		if length > int(mss) {
+		// Local jumbo on a plain TUN is already a complete software frame.
+		// Only a device that segments frames may receive GSO metadata.
+		if segmentOffload && length > int(mss) {
 			segment.gsoSize = uint16(mss)
 		}
 		var flags uint16
@@ -692,11 +695,14 @@ func (c *GoConn) pushDescriptors(offset uint64, length int, mss uint32, sentAt i
 
 func (c *GoConn) frameLength(pending int, mss uint32, segmentOffload bool) int {
 	limit := int(mss)
-	if segmentOffload {
-		limit = int(goGSOMaxSize(mss, segmentOffload))
+	if segmentOffload || c.localJumboEnabled() {
+		limit = int(c.gsoMaxSize(mss))
 		if frameLimit := int(c.frameLimit.Load()); frameLimit > 0 {
 			limit = min(limit, max(frameLimit, int(mss)))
 		}
+	}
+	if c.localJumbo {
+		limit = min(limit, goGSOMaxPayload)
 	}
 	return min(pending, limit)
 }
@@ -768,7 +774,7 @@ func (c *GoConn) transmitFrame(segment *goSegment) error {
 	if c.blockedValid && c.blockedFrame != nil && segment.offset == c.blockedSegment.offset && segment.length == c.blockedSegment.length {
 		frame, meta = c.blockedFrame, c.blockedMeta
 	} else {
-		offload := segment.gsoSize > 0 || c.engine.platformIO.transmitChecksumOffload()
+		offload := (segment.gsoSize > 0 && c.engine.platformIO.transmitSegmentOffload()) || c.engine.platformIO.transmitChecksumOffload()
 		buffer, payload, contiguous := c.transmitStore.leadingRun(segment.offset, segment.length)
 		if contiguous && buffer.Start() >= c.FrontHeadroom() {
 			var packet []byte
@@ -781,6 +787,7 @@ func (c *GoConn) transmitFrame(segment *goSegment) error {
 		}
 	}
 	err := c.engine.platformIO.writeData(frame, meta, c, segment.offset+uint64(segment.length))
+	err = c.localJumboWriteResult(err, segment.length)
 	switch err {
 	case errGoTransmitBlocked:
 		c.blockedFrame = frame

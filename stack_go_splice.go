@@ -17,7 +17,8 @@ import (
 const (
 	goSocketEventBatch = 64
 	goSpliceTokenShift = 8
-	goSpliceReadChunk  = 2 * goSlabSize
+	// The socket batch remains bounded by the existing window and capacity budget.
+	goSpliceReadChunk = 4 * goSlabSize
 )
 
 type SpliceSocket interface {
@@ -31,6 +32,14 @@ type SpliceOptions struct {
 	ReadCounters  []N.CountFunc
 	WriteCounters []N.CountFunc
 	OnClose       N.CloseHandlerFunc
+}
+
+// DownloadSpliceOptions accounts for bytes read from the source socket into
+// this connection's send storage. OnReadDone runs once on EOF or failure; it
+// must not block the stack's engine. It does not report whole-flow completion.
+type DownloadSpliceOptions struct {
+	WriteCounters []N.CountFunc
+	OnReadDone    N.CloseHandlerFunc
 }
 
 type PacketNAT struct {
@@ -113,19 +122,42 @@ func goCount(counters []N.CountFunc, n int) {
 }
 
 type goSpliceStream struct {
-	conn           *GoConn
-	owner          SpliceSocket
-	original       io.Closer
-	socket         goSocket
-	token          uint32
-	interest       uint8
-	options        SpliceOptions
-	dirtyNext      *GoConn
-	dirty          bool
-	blocked        bool
-	readStalled    bool
-	uploadClosed   bool
-	downloadClosed bool
+	conn            *GoConn
+	owner           SpliceSocket
+	original        io.Closer
+	socket          goSocket
+	token           uint32
+	interest        uint8
+	options         SpliceOptions
+	dirtyNext       *GoConn
+	dirty           bool
+	blocked         bool
+	readStalled     bool
+	uploadClosed    bool
+	downloadClosed  bool
+	downloadOnly    bool
+	onReadDone      N.CloseHandlerFunc
+	directional     bool
+	uploadEnabled   bool
+	downloadEnabled bool
+	onWriteDone     N.CloseHandlerFunc
+	pollRegistered  bool
+}
+
+// SpliceDownload reads a duplicated source socket directly into the send
+// storage. The source must be a nonblocking stream socket. The caller retains
+// the original socket for writes and must stop reading it before calling this
+// method. Reads from this GoConn stay available until SpliceUpload accepts the
+// other direction. Both calls require the same comparable syscall.Conn instance.
+// A successful handoff permanently reserves this GoConn's write side. Source
+// read deadlines and GoConn write deadlines do not apply to engine socket IO;
+// the caller must close this GoConn to cancel an accepted handoff.
+func (c *GoConn) SpliceDownload(source syscall.Conn, options DownloadSpliceOptions) bool {
+	if !c.directionalSourceSupported(source) || !c.writeAccess.TryLock() {
+		return false
+	}
+	defer c.writeAccess.Unlock()
+	return c.requestDirectionalSplice(source, false, options.WriteCounters, options.OnReadDone)
 }
 
 func (c *GoConn) Splice(owner SpliceSocket, options SpliceOptions) bool {
@@ -133,7 +165,7 @@ func (c *GoConn) Splice(owner SpliceSocket, options SpliceOptions) bool {
 		return false
 	}
 	c.access.Lock()
-	eligible := !c.dead && c.phase == goPhaseEstablished && !c.spliced && c.splicePending == nil
+	eligible := !c.dead && !c.writeShut && !c.finRequested && c.phase == goPhaseEstablished && !c.spliced && c.splicePending == nil && c.directionalSplice == nil
 	c.access.Unlock()
 	if !eligible {
 		return false
@@ -152,7 +184,7 @@ func (c *GoConn) Splice(owner SpliceSocket, options SpliceOptions) bool {
 	}
 	splice.socket = socket
 	c.access.Lock()
-	installed := !c.dead && !c.spliced && c.splicePending == nil
+	installed := !c.dead && !c.writeShut && !c.finRequested && !c.spliced && c.splicePending == nil && c.directionalSplice == nil
 	if installed {
 		c.splicePending = splice
 	}
@@ -172,13 +204,28 @@ func (s *goSpliceStream) Close() error {
 }
 
 func (e *goEngine) handleSpliceEngage(conn *GoConn) {
+	if e.handleDirectionalSpliceEngage(conn) {
+		return
+	}
 	conn.access.Lock()
 	splice := conn.splicePending
+	if splice != nil {
+		// Keep the reservation continuous while ownership and poll registration
+		// move outside access. A directional request must see pending or spliced.
+		conn.spliced = true
+	}
 	conn.splicePending = nil
 	conn.access.Unlock()
 	if splice == nil {
 		return
 	}
+	defer func() {
+		if conn.splice == nil {
+			conn.access.Lock()
+			conn.spliced = false
+			conn.access.Unlock()
+		}
+	}()
 	if conn.splice != nil {
 		e.spliceRelease(splice, net.ErrClosed)
 		return
@@ -211,6 +258,17 @@ func (e *goEngine) handleSpliceEngage(conn *GoConn) {
 
 func (e *goEngine) spliceRelease(splice *goSpliceStream, err error) {
 	splice.socket.close()
+	if splice.directional {
+		if done := splice.onReadDone; done != nil {
+			splice.onReadDone = nil
+			done(err)
+		}
+		if done := splice.onWriteDone; done != nil {
+			splice.onWriteDone = nil
+			done(err)
+		}
+		return
+	}
 	splice.owner.Detach()
 	splice.owner.Close()
 	if splice.options.OnClose != nil {
@@ -219,10 +277,14 @@ func (e *goEngine) spliceRelease(splice *goSpliceStream, err error) {
 }
 
 func (e *goEngine) spliceDetach(conn *GoConn, err error) {
+	e.releaseDirectionalPending(conn, err, true)
 	conn.access.Lock()
 	pending := conn.splicePending
 	conn.splicePending = nil
 	conn.spliced = false
+	if conn.directionalSplice != nil {
+		conn.directionalSplice.active = false
+	}
 	conn.access.Unlock()
 	if pending != nil {
 		e.spliceRelease(pending, err)
@@ -235,7 +297,9 @@ func (e *goEngine) spliceDetach(conn *GoConn, err error) {
 		e.spliceUnlinkDirty(conn)
 	}
 	conn.splice = nil
-	e.platformIO.unregisterSocket(&splice.socket)
+	if !splice.directional || splice.pollRegistered {
+		e.platformIO.unregisterSocket(&splice.socket)
+	}
 	e.releaseSpliceToken(splice.token)
 	e.spliceRelease(splice, err)
 }
@@ -278,18 +342,34 @@ func (e *goEngine) spliceSetInterest(conn *GoConn, interest uint8) {
 		return
 	}
 	splice.interest = interest
-	err := e.platformIO.updateSocket(&splice.socket, interest)
+	var err error
+	if splice.directional && interest == 0 {
+		if splice.pollRegistered {
+			e.platformIO.unregisterSocket(&splice.socket)
+			splice.pollRegistered = false
+		}
+		return
+	}
+	if splice.directional && !splice.pollRegistered {
+		err = e.platformIO.registerSocket(&splice.socket, splice.token, interest)
+		splice.pollRegistered = err == nil
+	} else {
+		err = e.platformIO.updateSocket(&splice.socket, interest)
+	}
 	if err != nil {
 		e.abortConn(conn, err)
 	}
 }
 
 func (e *goEngine) handleStreamEvent(conn *GoConn, event goSocketEvent) {
-	if event.writable && conn.splice != nil {
+	// ERR/HUP is reported as readable even for a write-only epoll interest.
+	// Probe the blocked write, never the still caller-owned download reader.
+	uploadFault := event.readable && conn.splice != nil && conn.splice.directional && conn.splice.blocked
+	if (event.writable || uploadFault) && conn.splice != nil && !conn.splice.downloadOnly {
 		conn.splice.blocked = false
 		e.spliceFlushUpload(conn)
 	}
-	if event.readable && conn.splice != nil {
+	if event.readable && conn.splice != nil && (!conn.splice.directional || conn.splice.downloadEnabled) {
 		e.spliceReadPeer(conn)
 	}
 }
@@ -306,6 +386,9 @@ func (e *goEngine) spliceDeliver(conn *GoConn, data []byte) {
 
 func (e *goEngine) spliceMarkDirty(conn *GoConn) {
 	splice := conn.splice
+	if splice.downloadOnly {
+		return
+	}
 	if splice.dirty {
 		return
 	}
@@ -328,6 +411,9 @@ func (e *goEngine) flushSpliceDirty() {
 
 func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 	splice := conn.splice
+	if splice.downloadOnly {
+		return
+	}
 	for !splice.blocked {
 		consumed := conn.consumedTail.Load()
 		available := conn.receiveAvailable.Load()
@@ -373,17 +459,21 @@ func (e *goEngine) spliceFlushUpload(conn *GoConn) {
 
 func (e *goEngine) spliceCheckUpload(conn *GoConn) {
 	splice := conn.splice
-	if splice.uploadClosed || !conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load() {
+	if splice.downloadOnly || splice.uploadClosed || !conn.finReceived || conn.receiveAvailable.Load() > conn.consumedTail.Load() {
 		return
 	}
 	splice.socket.shutdownWrite()
 	splice.uploadClosed = true
+	if splice.directional {
+		e.finishDirectionalUpload(conn, nil)
+		return
+	}
 	e.spliceMaybeFinish(conn)
 }
 
 func (e *goEngine) spliceAfterInput(conn *GoConn) {
 	splice := conn.splice
-	if splice == nil {
+	if splice == nil || splice.downloadOnly {
 		return
 	}
 	if conn.receiveAvailable.Load() > conn.consumedTail.Load() || (conn.finReceived && !splice.uploadClosed) {
@@ -398,6 +488,9 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 	// socket is waiting. Unacknowledged and out-of-order data remain retained.
 	defer conn.releaseDrainedSlabs()
 	splice := conn.splice
+	if splice == nil || splice.directional && !splice.downloadEnabled {
+		return
+	}
 	capacity := conn.loadTransmitCapacity()
 	for !splice.downloadClosed {
 		budget := conn.writeBudget(0, capacity)
@@ -422,6 +515,10 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 		}
 		switch {
 		case errno == 0 && n == 0:
+			if splice.directional {
+				e.finishDirectionalDownload(conn, nil)
+				return
+			}
 			splice.downloadClosed = true
 			e.spliceSetInterest(conn, splice.interest&^goInterestRead)
 			if conn.splice == nil {
@@ -482,7 +579,7 @@ func (e *goEngine) spliceResume(conn *GoConn) {
 
 func (e *goEngine) spliceMaybeFinish(conn *GoConn) {
 	splice := conn.splice
-	if splice == nil || !splice.uploadClosed || !splice.downloadClosed || !conn.finSent {
+	if splice == nil || splice.downloadOnly || !splice.uploadClosed || !splice.downloadClosed || !conn.finSent {
 		return
 	}
 	e.spliceDetach(conn, nil)
@@ -707,6 +804,7 @@ func (e *goEngine) releasePending(message *goMessage) {
 	switch message.kind {
 	case goMessageConnSplice:
 		conn := message.conn
+		e.releaseDirectionalPending(conn, net.ErrClosed, true)
 		conn.access.Lock()
 		pending := conn.splicePending
 		conn.splicePending = nil

@@ -39,6 +39,8 @@ type Go struct {
 	closed                 atomic.Bool
 	validateChecksum       bool
 	profile                goProfile
+	tcpLocalJumbo          bool
+	localJumboAddresses    []netip.Addr
 }
 
 func NewGo(options StackOptions) (*Go, error) {
@@ -66,6 +68,7 @@ func NewGo(options StackOptions) (*Go, error) {
 			InterfaceFinder: options.InterfaceFinder,
 		},
 		memoryPressure: options.MemoryPressure,
+		tcpLocalJumbo:  options.TCPLocalJumbo,
 		directory: goFlowDirectory{
 			flows:      make(map[flowKey]*GoConn),
 			udpSockets: make(map[netip.AddrPort]*GoUDPConn),
@@ -88,6 +91,14 @@ func NewGo(options StackOptions) (*Go, error) {
 	}
 	if len(options.TunOptions.Inet6Address) > 0 {
 		stack.inet6Address = options.TunOptions.Inet6Address[0].Addr()
+	}
+	if options.TCPLocalJumbo {
+		for _, prefix := range options.TunOptions.Inet4Address {
+			stack.localJumboAddresses = append(stack.localJumboAddresses, prefix.Addr())
+		}
+		for _, prefix := range options.TunOptions.Inet6Address {
+			stack.localJumboAddresses = append(stack.localJumboAddresses, prefix.Addr())
+		}
 	}
 	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
 	if isMemoryTun {

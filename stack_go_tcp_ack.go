@@ -560,6 +560,7 @@ func (e *goEngine) markLost(conn *GoConn, descriptor *goSentDescriptor) {
 		}
 		return
 	}
+	conn.disableLocalJumbo()
 	descriptor.flags |= goDescriptorLost
 	conn.flight.lostOut++
 	conn.lost++
@@ -898,12 +899,16 @@ func (e *goEngine) xmitRetransmitQueue(conn *GoConn) {
 }
 
 func (e *goEngine) transmitRetransmit(conn *GoConn, offset uint64, length int, probe bool) int {
+	conn.disableLocalJumbo()
 	windowEnd := uint64(max(conn.windowLeft2+int64(conn.peerWindow), 0))
 	limit := min(conn.transmittedTail.Load(), windowEnd)
 	if conn.peerWindow == 0 || offset >= limit {
 		return 0
 	}
 	length = int(min(uint64(length), uint64(conn.effectiveMSS.Load()), limit-offset))
+	if conn.localJumbo {
+		length = min(length, goGSOMaxPayload)
+	}
 	for _, descriptor := range conn.scoreboard.entries {
 		if descriptor.endOffset > offset {
 			length = min(length, int(descriptor.endOffset-offset))
@@ -1013,6 +1018,13 @@ func goGSOMaxSize(mss uint32, segmentOffload bool) uint32 {
 	return max(0xffff/mss*mss, mss)
 }
 
+func (c *GoConn) gsoMaxSize(mss uint32) uint32 {
+	if c.localJumbo {
+		return min(max(goGSOMaxPayload/mss*mss, mss), goGSOMaxPayload)
+	}
+	return goGSOMaxSize(mss, c.engine.platformIO.transmitSegmentOffload())
+}
+
 func (e *goEngine) updateFrameLimit(conn *GoConn) {
 	rate := conn.pacingRate.Load()
 	if rate == 0 {
@@ -1021,7 +1033,7 @@ func (e *goEngine) updateFrameLimit(conn *GoConn) {
 	}
 	bytes := rate >> goPacingShift
 	shift := conn.roundTripMin.get() >> goTSORoundTripShift
-	gsoMax := uint64(goGSOMaxSize(conn.effectiveMSS.Load(), conn.engine.platformIO.transmitSegmentOffload()))
+	gsoMax := uint64(conn.gsoMaxSize(conn.effectiveMSS.Load()))
 	if shift < 64 {
 		bytes += gsoMax >> shift
 	}
