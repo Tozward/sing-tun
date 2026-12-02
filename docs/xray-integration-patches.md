@@ -307,3 +307,82 @@ payload order. All pass with Go1.27.4 race detection three times. An overlay
 restoring only the extra capability recheck fails all eight cases on the IP
 fragment/checksum assertion. Blocked retries continue preserving frame metadata.
 This retires that experimental extra hunk while retaining the producer guard.
+## Native data plane Phase 1 — directional close and transmit ownership
+
+An upload-only socket handoff leaves the ordinary download transmitter in
+charge. The engine now selects its download splice path only when the splice
+owns that direction. Opening a blocked window or retrying a blocked device
+write wakes the correct transmitter. After accepted ordinary writes drain,
+the engine sends FIN and the ordinary worker exits without waiting for the
+independent upload to close. A discarded jumbo path also no longer inflates
+the segmentation bound.
+
+`TestGoDirectionalUploadOnlyOrdinaryDownloadBlockedAndFin` covers zero
+window and device write backpressure with a real upload handoff socket. The
+control on the pre-fix source fails both cases. Consumers can check
+`SupportsDirectionalSplice` once to avoid repeated handoff attempts on an
+unsupported device while preserving transient eligibility checks.
+
+Phase 0 was not run. The controlled device comparison requires simultaneous
+handoff, retransmission, frame-drop and CPU profile evidence. ST-PERF-002 stays
+at 128 KiB and no claim is made about its effect on the no-jumbo result.
+
+## Native data plane Phase 2 — vector reads and direct packet handoff
+
+`GoConn.ReadVector` uses the existing read lock, handshake gate, deadline
+and first-buffer waiter. A ready call copies contiguous bytes into the
+caller’s slices without waiting to fill them or retaining slab storage.
+Consumption and receive-window updates apply to the total copied range.
+Directional upload still requires exclusive access to the same read path.
+
+Xray uses the existing packet splice API. For address-and-port-dependent
+Go flows, the engine can recover the original tuple from its flow key.
+FakeIP and explicit redirects keep that full tuple on replies. Ordinary
+same-family replies keep Full-Cone behavior and cross-family replies use
+the original target. Endpoint-independent mappings and restricted filters
+retain upstream behavior.
+Packet downlink callbacks count payload bytes accepted by the device.
+Each platform returns the accepted byte total along with any batch error,
+so successful packets still count when another packet fails.
+
+## Native data plane Phase 3 — Android comparison
+
+Six runs on the same isolated Android device used a plain MTU 1500 TUN
+descriptor and synthetic loopback fixtures. Xray native Direct UDP measured
+10.02 CPU s/GiB and 0.219% median loss with local jumbo enabled. Stock sing-box
+1.15 alpha.16 measured 9.95 CPU s/GiB and zero loss. With local jumbo disabled,
+Xray native Direct TCP download measured 100.9 MB/s and 6.26 CPU s/GiB, while
+the stock control measured 170.1 MB/s and 4.22 CPU s/GiB. ST-PERF-002 remains
+at 128 KiB. These measurements leave the no-jumbo TCP cause unresolved.
+
+## 2026-12-02 — Direct UDP receive queue and ST-PERF-002 confirmation
+
+The Direct UDP Android diagnostic attributed the missing replies to the
+Xray outbound UDP socket's receive queue. The per-socket drop deltas of
+1,074 and 1,310 exactly matched `Udp.RcvbufErrors` and missing replies
+in the two runs. Xray now requests 8 MiB receive and send queue limits
+at native handoff, after preflight and draining cached packets. The
+effective size is set by the OS. Sing's packet splice API is unchanged.
+
+The Android preflight measured 16 MiB effective receive and send limits
+and zero drops on the Xray outbound socket in both 8-second runs.
+End-to-end loss was zero in the first run. In the second run, all 7,669
+missing Xray replies were accounted for by 5,086 drops on the test TUN's
+TX path and 2,583 drops on the test client's receive socket.
+
+The Stage 1 rerun followed a 75-second screen-off idle period. At MTU 1500
+and nominal 25 kpps, Xray received all 189,425 and 188,350 packets at
+23.678 and 23.544 kpps. Stock sing-box received all 190,775 and 191,675
+packets at 23.847 and 23.959 kpps. All four runs measured 0.000% loss.
+The Xray receive and send limits were 16 MiB in both runs. Its socket,
+TUN RX/TX, and userspace drop counters and `Udp.RcvbufErrors` deltas were
+zero. The two-round Stage 1 gate passed.
+
+Keep ST-PERF-002 at 128 KiB. With Jumbo disabled on an MTU 1500 Android
+TUN, the two paired runs delivered 150.3 and 179.2 MB/s at 128 KiB versus
+104.2 and 133.8 MB/s at 64 KiB. Relative to 128 KiB, the smaller batch was
+25%–31% slower. Both sizes recorded zero TCP retransmissions and zero TUN
+data frame drops. The 128 KiB CPU profile attributed 1.43% of cumulative
+samples to `runtime.netpoll`. The Xray release scope keeps the existing
+directional TCP handoff and excludes the conditional Phase 2.4 full-duplex
+splice.

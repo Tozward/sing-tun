@@ -458,7 +458,8 @@ func (w *GoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.
 	for index, buffer := range buffers {
 		if buffer.Len()+w.templateLength > mtu {
 			if count > 0 {
-				err := goIgnoreDropped(w.platformIO.writePacketBatch(frames[:count]))
+				_, err := w.platformIO.writePacketBatch(frames[:count])
+				err = goIgnoreDropped(err)
 				if err != nil {
 					return err
 				}
@@ -483,7 +484,8 @@ func (w *GoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.
 		frame.meta = meta
 		count++
 		if count == len(frames) {
-			err = goIgnoreDropped(w.platformIO.writePacketBatch(frames[:count]))
+			_, err = w.platformIO.writePacketBatch(frames[:count])
+			err = goIgnoreDropped(err)
 			if err != nil {
 				return err
 			}
@@ -494,7 +496,8 @@ func (w *GoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.
 	if count == 0 {
 		return nil
 	}
-	return goIgnoreDropped(w.platformIO.writePacketBatch(frames[:count]))
+	_, err := w.platformIO.writePacketBatch(frames[:count])
+	return goIgnoreDropped(err)
 }
 
 func (w *GoPacketConn) transmit(buffer *buf.Buffer, destination M.Socksaddr) error {

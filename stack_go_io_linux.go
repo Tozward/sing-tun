@@ -388,10 +388,11 @@ func (o *goLinuxIO) transmitBacklogBelowBatch(conn *GoConn) bool {
 func (o *goLinuxIO) flush() {
 }
 
-func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
+func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) (int, error) {
 	if o.device.closing.Load() {
-		return os.ErrClosed
+		return 0, os.ErrClosed
 	}
+	writtenPayload := 0
 	var writeError error
 	var segments [goPacketBatchSize + 1][]byte
 	for index := 0; index < len(frames); {
@@ -416,7 +417,7 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 			continue
 		}
 		if errno == unix.EBADF && o.device.closing.Load() {
-			return os.ErrClosed
+			return writtenPayload, os.ErrClosed
 		}
 		if errno != 0 && end-index > 1 {
 			switch errno {
@@ -431,8 +432,10 @@ func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
 			writeError = E.Errors(writeError, errGoFrameDropped)
 		} else if errno != 0 {
 			writeError = E.Errors(writeError, E.Cause(errno, "go: write UDP batch"))
+		} else {
+			writtenPayload += payloadLength
 		}
 		index = end
 	}
-	return writeError
+	return writtenPayload, writeError
 }

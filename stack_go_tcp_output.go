@@ -282,7 +282,7 @@ func (e *goEngine) handleTransmitRequest(conn *GoConn) {
 	if conn.dead {
 		return
 	}
-	if conn.splice != nil {
+	if conn.splice.handlesDownload() {
 		e.spliceResume(conn)
 		return
 	}
@@ -331,10 +331,9 @@ func (e *goEngine) retryBlockedOnEngine(conn *GoConn) {
 	conn.blockedFrame = nil
 	conn.transmitted(end)
 	conn.transmitAccess.Unlock()
-	if conn.splice != nil {
+	if conn.splice.handlesDownload() {
 		e.spliceResume(conn)
-		if conn.splice != nil && conn.splice.downloadClosed {
-			e.maybeSendFin(conn)
+		if conn.splice.handlesDownload() && conn.splice.downloadClosed {
 			e.spliceMaybeFinish(conn)
 		}
 		return
@@ -344,7 +343,7 @@ func (e *goEngine) retryBlockedOnEngine(conn *GoConn) {
 
 func (c *GoConn) wakeTransmitterGoroutine() {
 	c.access.Lock()
-	spawn := !c.transmitterRunning && !c.dead
+	spawn := !c.transmitterRunning && !c.transmitterFinishedLocked()
 	if spawn {
 		c.transmitterRunning = true
 	}
@@ -354,6 +353,12 @@ func (c *GoConn) wakeTransmitterGoroutine() {
 		return
 	}
 	c.transmitSignal.notify()
+}
+
+// Retransmissions and FIN retransmits belong to the engine. The ordinary
+// transmitter only needs to stay alive until all accepted writes are sent.
+func (c *GoConn) transmitterFinishedLocked() bool {
+	return c.dead || c.finRequested && !c.writing && c.transmittedTail.Load() == c.bufferedTail.Load()
 }
 
 func (c *GoConn) hasDataWaiting() bool {
@@ -375,6 +380,12 @@ func (c *GoConn) runTransmitter() {
 			_, _, armed := c.transmitLoop(true, 0)
 			c.transmitAccess.Unlock()
 			c.afterTransmit(armed)
+		}
+		c.access.Lock()
+		finished := c.transmitterFinishedLocked()
+		c.access.Unlock()
+		if finished {
+			return
 		}
 		select {
 		case <-c.transmitSignal:

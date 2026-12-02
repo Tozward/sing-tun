@@ -676,24 +676,25 @@ func (o *goDarwinIO) close() error {
 	return o.goPoller.close()
 }
 
-func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
+func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) (int, error) {
 	o.transmitAccess.Lock()
 	defer o.transmitAccess.Unlock()
 	if o.closing.Load() {
-		return os.ErrClosed
+		return 0, os.ErrClosed
 	}
 	defer func() {
 		clear(o.packetMessages[:])
 		clear(o.packetIovecs[:])
 	}()
 	o.flushLocked()
+	writtenPayload := 0
 	limit := len(frames)
 	for index := 0; index < len(frames); {
 		room := o.gateRoom(min(len(frames)-index, limit))
 		if room == 0 || o.batchCount > o.batchStart {
 			o.gateBlockLocked()
 			o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
-			return errGoFrameDropped
+			return writtenPayload, errGoFrameDropped
 		}
 		frame := &frames[index]
 		if frame.length+len(frame.payload) > goDarwinBatchFrameLimit {
@@ -701,10 +702,11 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 			err := o.writePacketLocked(segments[:])
 			if err == errGoTransmitBlocked {
 				o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
-				return errGoFrameDropped
+				return writtenPayload, errGoFrameDropped
 			} else if err != nil {
-				return err
+				return writtenPayload, err
 			}
+			writtenPayload += len(frame.payload)
 			index++
 			continue
 		}
@@ -733,7 +735,7 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 		written, errno := rawfile.NonBlockingSendMMsg(o.tunFd, o.packetMessages[:count])
 		if errno == unix.EINTR {
 			if o.closing.Load() {
-				return os.ErrClosed
+				return writtenPayload, os.ErrClosed
 			}
 			continue
 		}
@@ -744,18 +746,21 @@ func (o *goDarwinIO) writePacketBatch(frames []goUDPFrame) error {
 		if errno == unix.ENOBUFS || errno == unix.EAGAIN {
 			o.gateBlockLocked()
 			o.droppedEngineFrames.record(o.stack.logger, "UDP frames")
-			return errGoFrameDropped
+			return writtenPayload, errGoFrameDropped
 		}
 		if errno != 0 {
 			o.gateSubmitted += int64(count)
 			o.recordWriteError(errno)
-			return errGoFrameDropped
+			return writtenPayload, errGoFrameDropped
 		}
 		if written == 0 {
-			return unix.EIO
+			return writtenPayload, unix.EIO
+		}
+		for _, sent := range frames[index : index+written] {
+			writtenPayload += len(sent.payload)
 		}
 		o.gateSubmitted += int64(written)
 		index += written
 	}
-	return nil
+	return writtenPayload, nil
 }

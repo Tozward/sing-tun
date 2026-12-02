@@ -235,16 +235,17 @@ func (o *goMemoryIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoC
 	return o.enqueue(frame, meta, goOutboundData, owner, segmentEnd)
 }
 
-func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) error {
+func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) (int, error) {
 	udpSegmentation := o.tun.offload.Load()&memoryTunOffloadUDPSegmentation != 0
 	var writeErr error
+	writtenPayload := 0
 	var segments [goPacketBatchSize + 1][]byte
 	for index := 0; index < len(frames); {
 		frame := &frames[index]
 		end := index + 1
 		meta := frame.meta
+		payloadLength := len(frame.payload)
 		if udpSegmentation && frame.meta.needsChecksum {
-			var payloadLength int
 			end, payloadLength = goUDPSegmentRun(frames, index)
 			if end-index > 1 {
 				meta = frame.coalesce(payloadLength)
@@ -254,10 +255,14 @@ func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) error {
 		for packetIndex := index; packetIndex < end; packetIndex++ {
 			segments[packetIndex-index+1] = frames[packetIndex].payload
 		}
-		writeErr = E.Errors(writeErr, o.enqueue(segments[:end-index+1], meta, goOutboundDatagram, nil, 0))
+		if err := o.enqueue(segments[:end-index+1], meta, goOutboundDatagram, nil, 0); err != nil {
+			writeErr = E.Errors(writeErr, err)
+		} else {
+			writtenPayload += payloadLength
+		}
 		index = end
 	}
-	return writeErr
+	return writtenPayload, writeErr
 }
 
 func (o *goMemoryIO) transmitBacklogBelowBatch(conn *GoConn) bool {

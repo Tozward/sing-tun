@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/sys/unix"
 )
@@ -130,6 +131,128 @@ func TestGoDirectionalSpliceAttachOrders(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Keep the real handoff socket and control the client-side TUN device so the
+// same cases can exercise both the worker and engine transmit implementations.
+type directionalBlockedTestIO struct {
+	*downloadSpliceTestIO
+	blocked atomic.Bool
+	waiters goBlockedWriters
+	frames  chan []byte
+}
+
+func (i *directionalBlockedTestIO) writeFrame(frame [][]byte, _ ForwardFrameMeta) error {
+	i.frames <- bytes.Join(frame, nil)
+	return nil
+}
+
+func (i *directionalBlockedTestIO) writeData(frame [][]byte, meta ForwardFrameMeta, _ *GoConn, _ uint64) error {
+	if i.blocked.Load() {
+		return errGoTransmitBlocked
+	}
+	return i.writeFrame(frame, meta)
+}
+
+func (i *directionalBlockedTestIO) armTransmitWritable(_ *GoConn) (*goBlockedWriters, error) {
+	return &i.waiters, nil
+}
+
+func TestGoDirectionalUploadOnlyOrdinaryDownloadBlockedAndFin(t *testing.T) {
+	for _, deviceBlocked := range []bool{false, true} {
+		name := "zero-window"
+		if deviceBlocked {
+			name = "device-backpressure"
+		}
+		t.Run(name, func(t *testing.T) {
+			conn, platform := newDownloadSpliceTestConn(t)
+			engine := conn.engine
+			capture := &directionalBlockedTestIO{downloadSpliceTestIO: platform, frames: make(chan []byte, 16)}
+			engine.platformIO = capture
+			source, peer := downloadSpliceSocketPair(t)
+			if !conn.SpliceUpload(source, UploadSpliceOptions{}) {
+				t.Fatal("upload handoff declined")
+			}
+			engine.drainControlQueue()
+			if conn.splice == nil || !conn.splice.uploadEnabled || conn.splice.downloadEnabled {
+				t.Fatal("expected an upload-only handoff")
+			}
+			if deviceBlocked {
+				capture.blocked.Store(true)
+			} else {
+				conn.peerWindow = 0
+				conn.publishPermit(conn.sendUnacked.Load())
+			}
+
+			payload := kernelPayload(3*1460+321, 113)
+			var n int
+			var err error
+			if deviceBlocked {
+				n, err = conn.WriteVector([][]byte{payload[:1234], payload[1234:]})
+			} else {
+				n, err = conn.Write(payload)
+			}
+			if err != nil || n != len(payload) {
+				t.Fatalf("write accepted %d of %d bytes: %v", n, len(payload), err)
+			}
+			if err = conn.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			engine.drainControlQueue()
+
+			transmitterRunning := func() bool {
+				conn.access.Lock()
+				defer conn.access.Unlock()
+				return conn.transmitterRunning
+			}
+			if deviceBlocked {
+				directionalSpliceWait(t, func() bool { return conn.blockedOn == &capture.waiters }, engine.drainControlQueue)
+				if !goEngineTransmits && !transmitterRunning() {
+					t.Fatal("ordinary transmitter never parked on the blocked frame")
+				}
+			}
+			if !conn.finPending || conn.finSent || len(capture.frames) != 0 {
+				t.Fatal("download or FIN escaped while blocked")
+			}
+			if deviceBlocked {
+				capture.blocked.Store(false)
+				engine.releaseBlockedWriters(&capture.waiters)
+			} else {
+				conn.peerWindow = 65535
+				conn.publishPermit(conn.sendUnacked.Load())
+			}
+			directionalSpliceWait(t, func() bool { return conn.finSent && !transmitterRunning() }, engine.drainControlQueue)
+
+			var received []byte
+			var eof bool
+			for len(capture.frames) > 0 {
+				packet := header.IPv4(<-capture.frames)
+				tcp := header.TCP(packet.Payload())
+				if eof || tcp.Flags()&header.TCPFlagRst != 0 {
+					t.Fatalf("unexpected flags or data after EOF: %v", tcp.Flags())
+				}
+				received = append(received, tcp.Payload()...)
+				if tcp.Flags()&header.TCPFlagFin != 0 {
+					eof = true
+					if tcp.SequenceNumber() != conn.sendISN+1+uint32(len(payload)) {
+						t.Fatalf("FIN at wrong sequence number: %d", tcp.SequenceNumber())
+					}
+				}
+			}
+			if !bytes.Equal(received, payload) || !eof {
+				t.Fatalf("client received %d of %d bytes; FIN=%v", len(received), len(payload), eof)
+			}
+
+			upload := []byte("upload still available after download FIN")
+			engine.deliverInOrder(conn, upload)
+			engine.spliceAfterInput(conn)
+			engine.flushSpliceDirty()
+			got := make([]byte, len(upload))
+			if _, err := io.ReadFull(peer, got); err != nil || !bytes.Equal(got, upload) {
+				t.Fatalf("upload after ordinary download shutdown: %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -585,5 +708,28 @@ func TestGoKernelDirectionalSplice(t *testing.T) {
 				t.Fatalf("kernel counters: upload=%d, download=%d", upCount.Load(), downCount.Load())
 			}
 		}
+	}
+}
+
+func TestGoReadVectorExcludesUploadSplice(t *testing.T) {
+	conn, _ := newDownloadSpliceTestConn(t)
+	source, _ := downloadSpliceSocketPair(t)
+	first, second := make([]byte, 3), make([]byte, 12)
+	done := startParkedReadVectorTest(t, conn, [][]byte{nil, first, second})
+	if conn.SpliceUpload(source, UploadSpliceOptions{}) {
+		t.Fatal("upload handoff stole an active vector reader")
+	}
+	payload := []byte("vector read")
+	conn.engine.deliverInOrder(conn, payload)
+	result := awaitReadVectorTestResult(t, done)
+	if result.err != nil || result.n != len(payload) || !bytes.Equal(first, payload[:3]) || !bytes.Equal(second[:len(payload)-3], payload[3:]) {
+		t.Fatalf("rejected handoff disturbed vector read: %+v", result)
+	}
+	if !conn.SpliceUpload(source, UploadSpliceOptions{}) {
+		t.Fatal("completed vector read retained upload ownership")
+	}
+	conn.engine.drainControlQueue()
+	if n, err := conn.ReadVector([][]byte{first, second}); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("vector read stole accepted upload handoff: n=%d err=%v", n, err)
 	}
 }

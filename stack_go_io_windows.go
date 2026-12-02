@@ -316,8 +316,9 @@ func (o *goWindowsIO) releaseReadBuffers() {
 	o.receiveSlots.sleep()
 }
 
-func (o *goWindowsIO) writePacketBatch(frames []goUDPFrame) error {
+func (o *goWindowsIO) writePacketBatch(frames []goUDPFrame) (int, error) {
 	var writeError error
+	writtenPayload := 0
 	var segments [2][]byte
 	for index := range frames {
 		frame := &frames[index]
@@ -326,9 +327,11 @@ func (o *goWindowsIO) writePacketBatch(frames []goUDPFrame) error {
 		err := o.writeFrame(segments[:], frame.meta)
 		if err != nil {
 			writeError = E.Errors(writeError, err)
+		} else {
+			writtenPayload += len(frame.payload)
 		}
 	}
-	return writeError
+	return writtenPayload, writeError
 }
 
 func (o *goWindowsIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {

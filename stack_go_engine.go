@@ -171,6 +171,7 @@ type goEngine struct {
 	packetMessages       [goPacketBatchSize]goPacketMessage
 	packetFrames         [goPacketBatchSize]goUDPFrame
 	packetFrameCount     int
+	packetFrameSplice    *goSplicePacket
 	packetUploads        [goPacketBatchSize]goPacketUpload
 	packetUploadCount    int
 	packetDirtyList      *goSplicePacket

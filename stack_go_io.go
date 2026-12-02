@@ -50,7 +50,8 @@ type goPlatformIO interface {
 	writePacket(packet []byte, meta ForwardFrameMeta) error
 	writeDatagram(packet []byte, meta ForwardFrameMeta) error
 	writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoConn, segmentEnd uint64) error
-	writePacketBatch(frames []goUDPFrame) error
+	// writePacketBatch returns the accepted UDP payload bytes, including on partial failure.
+	writePacketBatch(frames []goUDPFrame) (int, error)
 	transmitBacklogBelowBatch(conn *GoConn) bool
 	releaseReadBuffers()
 	flush()

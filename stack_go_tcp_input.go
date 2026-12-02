@@ -551,7 +551,7 @@ func (c *GoConn) releaseDrainedSlabs() {
 }
 
 func (c *GoConn) wakeTransmitter() {
-	if c.splice != nil {
+	if c.splice.handlesDownload() {
 		c.engine.spliceResume(c)
 		return
 	}
@@ -968,6 +968,8 @@ func (e *goEngine) maybeSendFin(conn *GoConn) {
 	conn.finSent = true
 	segment := goSegment{offset: conn.finOffset, flags: header.TCPFlagFin | header.TCPFlagAck}
 	e.writeConnControl(conn, &segment)
+	// An idle ordinary transmitter can now stop even if upload stays open.
+	conn.transmitSignal.notify()
 	switch conn.state {
 	case goTCPCloseWait:
 		conn.state = goTCPLastAck
@@ -1164,7 +1166,7 @@ func (e *goEngine) releaseBlockedWriters(waiters *goBlockedWriters) {
 }
 
 func (e *goEngine) releaseBlockedWriter(conn *GoConn) {
-	if conn.splice != nil || goEngineTransmits {
+	if conn.splice.handlesDownload() || goEngineTransmits {
 		e.retryBlockedOnEngine(conn)
 	} else {
 		conn.transmitSignal.notify()

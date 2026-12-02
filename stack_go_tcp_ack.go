@@ -1019,7 +1019,7 @@ func goGSOMaxSize(mss uint32, segmentOffload bool) uint32 {
 }
 
 func (c *GoConn) gsoMaxSize(mss uint32) uint32 {
-	if c.localJumbo {
+	if c.localJumboEnabled() {
 		return min(max(goGSOMaxPayload/mss*mss, mss), goGSOMaxPayload)
 	}
 	return goGSOMaxSize(mss, c.engine.platformIO.transmitSegmentOffload())

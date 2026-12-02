@@ -144,6 +144,10 @@ type goSpliceStream struct {
 	pollRegistered  bool
 }
 
+func (s *goSpliceStream) handlesDownload() bool {
+	return s != nil && (!s.directional || s.downloadEnabled)
+}
+
 // SpliceDownload reads a duplicated source socket directly into the send
 // storage. The source must be a nonblocking stream socket. The caller retains
 // the original socket for writes and must stop reading it before calling this
@@ -488,7 +492,7 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 	// socket is waiting. Unacknowledged and out-of-order data remain retained.
 	defer conn.releaseDrainedSlabs()
 	splice := conn.splice
-	if splice == nil || splice.directional && !splice.downloadEnabled {
+	if !splice.handlesDownload() {
 		return
 	}
 	capacity := conn.loadTransmitCapacity()
@@ -544,7 +548,7 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 }
 
 func (e *goEngine) spliceTransmit(conn *GoConn) bool {
-	if !conn.transmitAccess.TryLock() {
+	if !conn.splice.handlesDownload() || !conn.transmitAccess.TryLock() {
 		return true
 	}
 	if conn.blockedValid {
@@ -562,6 +566,7 @@ func (e *goEngine) spliceTransmit(conn *GoConn) bool {
 	if result == goTransmitBlocked {
 		e.handleTransmitBlocked(conn)
 	}
+	e.maybeSendFin(conn)
 	return true
 }
 
@@ -570,7 +575,7 @@ func (e *goEngine) spliceResume(conn *GoConn) {
 		return
 	}
 	splice := conn.splice
-	if splice == nil || !splice.readStalled || splice.downloadClosed || conn.writeBudget(0, conn.loadTransmitCapacity()) <= 0 {
+	if !splice.handlesDownload() || !splice.readStalled || splice.downloadClosed || conn.writeBudget(0, conn.loadTransmitCapacity()) <= 0 {
 		return
 	}
 	splice.readStalled = false
@@ -611,6 +616,7 @@ type goSplicePacket struct {
 	peer        netip.AddrPort
 	origin      M.Socksaddr
 	destination M.Socksaddr
+	flowTarget  M.Socksaddr
 	direct      map[netip.Addr]struct{}
 	options     SplicePacketOptions
 	uploadHead  int
@@ -623,10 +629,10 @@ func (c *UDPNatConn) Splice(owner SpliceSocket, options SplicePacketOptions) boo
 	if !isGoPacketConn || writer.conn.Load() != c {
 		return false
 	}
-	return writer.spliceTo(owner, options)
+	return writer.spliceTo(owner, options, c.service.filtering == NATFilteringEndpointIndependent)
 }
 
-func (w *GoPacketConn) spliceTo(owner SpliceSocket, options SplicePacketOptions) bool {
+func (w *GoPacketConn) spliceTo(owner SpliceSocket, options SplicePacketOptions, endpointIndependentFiltering bool) bool {
 	if !w.platformIO.supportsSockets() {
 		return false
 	}
@@ -634,6 +640,11 @@ func (w *GoPacketConn) spliceTo(owner SpliceSocket, options SplicePacketOptions)
 		return false
 	}
 	splice := &goSplicePacket{writer: w, owner: owner, options: options, uploadHead: -1, uploadTail: -1}
+	// Address-and-port-dependent flows have a single original target. Only
+	// those flows can safely use it for a reply from a different IP family.
+	if endpointIndependentFiltering && w.key.destinationAddr.IsValid() && w.key.destinationPort != 0 {
+		splice.flowTarget = M.SocksaddrFrom(w.key.destinationAddr, w.key.destinationPort)
+	}
 	original, attached := owner.Attach(splice)
 	if !attached {
 		return false
@@ -886,6 +897,14 @@ func (s *goSplicePacket) mapDownload(source M.Socksaddr) M.Socksaddr {
 	if s.options.NAT.Unidirectional {
 		return source
 	}
+	if s.flowTarget.IsValid() {
+		if s.options.NAT.FakeIP && s.origin == s.flowTarget {
+			return s.flowTarget
+		}
+		if source.IsIP() && source.IsIPv4() != s.flowTarget.IsIPv4() {
+			return s.flowTarget
+		}
+	}
 	if s.origin.IsValid() && source.Addr == s.destination.Addr && (s.destination.IsIP() || source.Fqdn == s.destination.Fqdn) {
 		if !s.rewritePort {
 			return M.Socksaddr{Addr: s.origin.Addr, Port: source.Port}
@@ -1000,7 +1019,6 @@ func (e *goEngine) packetSpliceRead(w *GoPacketConn) {
 				destination = splice.mapDownload(M.SocksaddrFromNetIP(source))
 			}
 			if destination.IsIP() && natConn.allowPeer(destination) {
-				goCount(splice.options.WriteCounters, buffer.Len())
 				e.packetSpliceDownload(w, buffer.Bytes(), destination)
 				delivered = true
 			}
@@ -1072,15 +1090,22 @@ func (e *goEngine) flushPacketFrames() {
 	if e.packetFrameCount == 0 {
 		return
 	}
-	err := e.platformIO.writePacketBatch(e.packetFrames[:e.packetFrameCount])
+	frames := e.packetFrames[:e.packetFrameCount]
+	splice := e.packetFrameSplice
+	writtenPayload, err := e.platformIO.writePacketBatch(frames)
+	if writtenPayload > 0 || err == nil {
+		goCount(splice.options.WriteCounters, writtenPayload)
+	}
 	if err != nil && err != errGoFrameDropped {
 		e.stack.logger.Trace(E.Cause(err, "go: write packet batch"))
 	}
-	clear(e.packetFrames[:e.packetFrameCount])
+	clear(frames)
 	e.packetFrameCount = 0
+	e.packetFrameSplice = nil
 }
 
 func (e *goEngine) packetSpliceDownload(w *GoPacketConn, data []byte, destination M.Socksaddr) {
+	splice := w.splice
 	if len(data)+w.templateLength > w.platformIO.mtu() {
 		e.flushPacketFrames()
 		buffer := buf.NewSize(w.FrontHeadroom() + len(data))
@@ -1090,8 +1115,13 @@ func (e *goEngine) packetSpliceDownload(w *GoPacketConn, data []byte, destinatio
 		buffer.Release()
 		if err != nil {
 			e.stack.logger.Trace(E.Cause(err, "go: write fragmented packet"))
+		} else {
+			goCount(splice.options.WriteCounters, len(data))
 		}
 		return
+	}
+	if e.packetFrameSplice != splice {
+		e.flushPacketFrames()
 	}
 	frame := &e.packetFrames[e.packetFrameCount]
 	meta, err := w.preparePacketHeader(frame.header[:], data, destination, w.platformIO.transmitChecksumOffload())
@@ -1104,6 +1134,7 @@ func (e *goEngine) packetSpliceDownload(w *GoPacketConn, data []byte, destinatio
 	frame.length = w.templateLength
 	frame.payload = data
 	frame.meta = meta
+	e.packetFrameSplice = splice
 	e.packetFrameCount++
 	if e.packetFrameCount == len(e.packetFrames) {
 		e.flushPacketFrames()

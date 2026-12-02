@@ -67,8 +67,14 @@ func (c *GoConn) SpliceUpload(target syscall.Conn, options UploadSpliceOptions) 
 	return c.requestDirectionalSplice(target, true, options.ReadCounters, options.OnWriteDone)
 }
 
+// SupportsDirectionalSplice reports the device's socket capability. A true
+// result does not guarantee that either direction can be claimed yet.
+func (c *GoConn) SupportsDirectionalSplice() bool {
+	return goSpliceDuplicatesSocket && c.engine.platformIO.supportsSockets()
+}
+
 func (c *GoConn) directionalSourceSupported(source syscall.Conn) bool {
-	return source != nil && goSpliceDuplicatesSocket && c.engine.platformIO.supportsSockets() &&
+	return source != nil && c.SupportsDirectionalSplice() &&
 		reflect.TypeOf(source).Comparable()
 }
 
