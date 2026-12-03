@@ -122,26 +122,28 @@ func goCount(counters []N.CountFunc, n int) {
 }
 
 type goSpliceStream struct {
-	conn            *GoConn
-	owner           SpliceSocket
-	original        io.Closer
-	socket          goSocket
-	token           uint32
-	interest        uint8
-	options         SpliceOptions
-	dirtyNext       *GoConn
-	dirty           bool
-	blocked         bool
-	readStalled     bool
-	uploadClosed    bool
-	downloadClosed  bool
-	downloadOnly    bool
-	onReadDone      N.CloseHandlerFunc
-	directional     bool
-	uploadEnabled   bool
-	downloadEnabled bool
-	onWriteDone     N.CloseHandlerFunc
-	pollRegistered  bool
+	conn                     *GoConn
+	owner                    SpliceSocket
+	original                 io.Closer
+	socket                   goSocket
+	token                    uint32
+	interest                 uint8
+	options                  SpliceOptions
+	dirtyNext                *GoConn
+	dirty                    bool
+	blocked                  bool
+	readStalled              bool
+	uploadClosed             bool
+	downloadClosed           bool
+	downloadOnly             bool
+	onReadDone               N.CloseHandlerFunc
+	directional              bool
+	uploadEnabled            bool
+	downloadEnabled          bool
+	uploadTransferOriginal   bool
+	downloadTransferOriginal bool
+	onWriteDone              N.CloseHandlerFunc
+	pollRegistered           bool
 }
 
 func (s *goSpliceStream) handlesDownload() bool {
@@ -161,7 +163,19 @@ func (c *GoConn) SpliceDownload(source syscall.Conn, options DownloadSpliceOptio
 		return false
 	}
 	defer c.writeAccess.Unlock()
-	return c.requestDirectionalSplice(source, false, options.WriteCounters, options.OnReadDone)
+	return c.requestDirectionalSplice(source, false, false, options.WriteCounters, options.OnReadDone)
+}
+
+// SpliceDownloadOwned opts into releasing the original TCP socket once both
+// directions have engaged using the corresponding Owned methods. The caller
+// must quiesce reads, writes, deadlines and raw FD operations before both
+// handoffs engage; only an eventual Close is permitted afterward.
+func (c *GoConn) SpliceDownloadOwned(source syscall.Conn, options DownloadSpliceOptions) bool {
+	if !c.directionalSourceSupported(source) || !c.writeAccess.TryLock() {
+		return false
+	}
+	defer c.writeAccess.Unlock()
+	return c.requestDirectionalSplice(source, false, true, options.WriteCounters, options.OnReadDone)
 }
 
 func (c *GoConn) Splice(owner SpliceSocket, options SpliceOptions) bool {

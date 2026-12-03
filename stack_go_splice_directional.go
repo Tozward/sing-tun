@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"io"
 	"net"
 	"reflect"
 	"syscall"
@@ -19,8 +20,9 @@ type UploadSpliceOptions struct {
 
 // goDirectionalSpliceState is protected by GoConn.access. The original must be
 // the same comparable syscall.Conn instance in both calls, not another wrapper
-// or a recycled descriptor. The caller keeps that original alive until both
-// accepted directions finish. Active socket state belongs only to the engine.
+// or a recycled descriptor. Ordinary handoffs retain the original until both
+// directions finish. Owned handoffs may release it after both engage. Active
+// socket state belongs only to the engine.
 type goDirectionalSpliceState struct {
 	original        syscall.Conn
 	uploadClaimed   bool
@@ -32,11 +34,12 @@ type goDirectionalSpliceState struct {
 }
 
 type goDirectionalSpliceRequest struct {
-	socket    goSocket
-	hasSocket bool
-	upload    bool
-	counters  []N.CountFunc
-	done      N.CloseHandlerFunc
+	transferOriginal bool
+	socket           goSocket
+	hasSocket        bool
+	upload           bool
+	counters         []N.CountFunc
+	done             N.CloseHandlerFunc
 }
 
 func (r *goDirectionalSpliceRequest) finish(err error) {
@@ -64,7 +67,20 @@ func (c *GoConn) SpliceUpload(target syscall.Conn, options UploadSpliceOptions) 
 		return false
 	}
 	defer c.readAccess.Unlock()
-	return c.requestDirectionalSplice(target, true, options.ReadCounters, options.OnWriteDone)
+	return c.requestDirectionalSplice(target, true, false, options.ReadCounters, options.OnWriteDone)
+}
+
+// SpliceUploadOwned opts into releasing the original TCP socket once both
+// directions have been engaged using the corresponding Owned methods. The
+// caller must quiesce all reads, writes, deadlines and raw FD operations before
+// both handoffs are engaged; only an eventual Close is permitted afterward.
+// Ordinary directional splice retains caller ownership.
+func (c *GoConn) SpliceUploadOwned(target syscall.Conn, options UploadSpliceOptions) bool {
+	if !c.directionalSourceSupported(target) || !c.readAccess.TryLock() {
+		return false
+	}
+	defer c.readAccess.Unlock()
+	return c.requestDirectionalSplice(target, true, true, options.ReadCounters, options.OnWriteDone)
 }
 
 // SupportsDirectionalSplice reports the device's socket capability. A true
@@ -97,7 +113,7 @@ func (c *GoConn) directionalSpliceEligible(source syscall.Conn, upload bool) boo
 	return !c.writeShut && !c.finRequested
 }
 
-func (c *GoConn) requestDirectionalSplice(source syscall.Conn, upload bool, counters []N.CountFunc, done N.CloseHandlerFunc) bool {
+func (c *GoConn) requestDirectionalSplice(source syscall.Conn, upload, transferOriginal bool, counters []N.CountFunc, done N.CloseHandlerFunc) bool {
 	c.access.Lock()
 	eligible := c.directionalSpliceEligible(source, upload)
 	c.access.Unlock()
@@ -109,7 +125,7 @@ func (c *GoConn) requestDirectionalSplice(source syscall.Conn, upload bool, coun
 		return false
 	}
 	request := &goDirectionalSpliceRequest{
-		socket: socket, hasSocket: true, upload: upload, counters: counters, done: done,
+		socket: socket, hasSocket: true, upload: upload, transferOriginal: transferOriginal, counters: counters, done: done,
 	}
 	c.access.Lock()
 	installed := c.directionalSpliceEligible(source, upload)
@@ -145,6 +161,7 @@ func (e *goEngine) handleDirectionalSpliceEngage(conn *GoConn) bool {
 		conn.access.Unlock()
 		return false
 	}
+	original := state.original
 	upload, download := state.uploadPending, state.downloadPending
 	state.uploadPending, state.downloadPending = nil, nil
 	cancelled := state.stopped || conn.userClosed || conn.abort
@@ -181,11 +198,13 @@ func (e *goEngine) handleDirectionalSpliceEngage(conn *GoConn) bool {
 		}
 		if request.upload {
 			splice.uploadEnabled = true
+			splice.uploadTransferOriginal = request.transferOriginal
 			splice.downloadOnly = false
 			splice.options.ReadCounters = request.counters
 			splice.onWriteDone = request.done
 		} else {
 			splice.downloadEnabled = true
+			splice.downloadTransferOriginal = request.transferOriginal
 			splice.options.WriteCounters = request.counters
 			splice.onReadDone = request.done
 		}
@@ -195,6 +214,18 @@ func (e *goEngine) handleDirectionalSpliceEngage(conn *GoConn) bool {
 			e.spliceFlushUpload(conn)
 		} else {
 			e.spliceSetInterest(conn, splice.interest|goInterestRead)
+		}
+		// Closing is optional and requires both directions to be active and
+		// registered. In particular, registration failure must leave the
+		// caller's original socket alone. The engine retains its duplicate.
+		if goSpliceDuplicatesSocket && conn.splice == splice && splice.pollRegistered &&
+			splice.uploadEnabled && splice.downloadEnabled &&
+			splice.uploadTransferOriginal && splice.downloadTransferOriginal {
+			if original, ok := original.(*net.TCPConn); ok {
+				splice.uploadTransferOriginal = false
+				splice.downloadTransferOriginal = false
+				go func(c io.Closer) { _ = c.Close() }(original)
+			}
 		}
 	}
 	e.updateDirectionalSpliced(conn)
