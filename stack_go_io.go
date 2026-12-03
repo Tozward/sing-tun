@@ -29,6 +29,7 @@ type goSocketEvent struct {
 	token    uint32
 	readable bool
 	writable bool
+	terminal bool
 }
 
 const (

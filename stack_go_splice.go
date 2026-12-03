@@ -244,6 +244,7 @@ func (e *goEngine) handleSpliceEngage(conn *GoConn) {
 		err = splice.original.Close()
 	}
 	if err == nil {
+		splice.socket.enableStreamPollRetention()
 		err = e.platformIO.registerSocket(&splice.socket, splice.token, goInterestRead)
 	}
 	if err != nil {
@@ -366,6 +367,9 @@ func (e *goEngine) spliceSetInterest(conn *GoConn, interest uint8) {
 }
 
 func (e *goEngine) handleStreamEvent(conn *GoConn, event goSocketEvent) {
+	if event.terminal && e.handleDormantSpliceTerminal(conn) {
+		return
+	}
 	// ERR/HUP is reported as readable even for a write-only epoll interest.
 	// Probe the blocked write, never the still caller-owned download reader.
 	uploadFault := event.readable && conn.splice != nil && conn.splice.directional && conn.splice.blocked
@@ -519,16 +523,8 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 		}
 		switch {
 		case errno == 0 && n == 0:
-			if splice.directional {
-				e.finishDirectionalDownload(conn, nil)
-				return
-			}
-			splice.downloadClosed = true
-			e.spliceSetInterest(conn, splice.interest&^goInterestRead)
-			if conn.splice == nil {
-				return
-			}
-			conn.finPending = true
+			e.spliceDownloadEOF(conn)
+			return
 		case errno == 0:
 			conn.bufferedTail.Store(buffered + uint64(n))
 			goCount(splice.options.WriteCounters, n)
@@ -543,6 +539,22 @@ func (e *goEngine) spliceReadPeer(conn *GoConn) {
 			return
 		}
 	}
+	e.maybeSendFin(conn)
+	e.spliceMaybeFinish(conn)
+}
+
+func (e *goEngine) spliceDownloadEOF(conn *GoConn) {
+	splice := conn.splice
+	if splice.directional {
+		e.finishDirectionalDownload(conn, nil)
+		return
+	}
+	splice.downloadClosed = true
+	e.spliceSetInterest(conn, splice.interest&^goInterestRead)
+	if conn.splice == nil {
+		return
+	}
+	conn.finPending = true
 	e.maybeSendFin(conn)
 	e.spliceMaybeFinish(conn)
 }

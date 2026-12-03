@@ -23,11 +23,12 @@ const (
 type goIOVector = unix.Iovec
 
 type goSocket struct {
-	fd                int
-	token             uint32
-	registered        bool
-	packetGRO         bool
-	packetGSODisabled bool
+	fd                     int
+	token                  uint32
+	registered             bool
+	keepStreamRegistration bool
+	packetGRO              bool
+	packetGSODisabled      bool
 }
 
 func goSpliceSocket(conn syscall.Conn) (goSocket, error) {

@@ -13,6 +13,31 @@ type goTCPLocalJumboIO interface {
 	supportsTCPLocalJumbo() bool
 }
 
+func (s *Go) warnUnavailableLocalJumbo(queues []goPlatformIO) {
+	if !s.tcpLocalJumbo || s.logger == nil {
+		return
+	}
+	if len(s.localJumboAddresses) == 0 {
+		s.logger.Warn("go: tcpLocalJumbo disabled: no local TUN address configured")
+		return
+	}
+	var capablePlatform bool
+	for _, queue := range queues {
+		capability, ok := queue.(goTCPLocalJumboIO)
+		if ok {
+			capablePlatform = true
+			if capability.supportsTCPLocalJumbo() {
+				return
+			}
+		}
+	}
+	if capablePlatform {
+		s.logger.Warn("go: tcpLocalJumbo disabled: TUN uses packet information or virtio/GSO headers; a plain TUN queue is required")
+	} else {
+		s.logger.Warn("go: tcpLocalJumbo disabled: this platform or TUN device does not support local TCP jumbo frames")
+	}
+}
+
 func (s *Go) localJumboPeer(peer netip.Addr, platform goPlatformIO) bool {
 	if !s.tcpLocalJumbo {
 		return false

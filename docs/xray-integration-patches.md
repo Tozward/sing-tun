@@ -386,3 +386,21 @@ data frame drops. The 128 KiB CPU profile attributed 1.43% of cumulative
 samples to `runtime.netpoll`. The Xray release scope keeps the existing
 directional TCP handoff and excludes the conditional Phase 2.4 full-duplex
 splice.
+
+## 2026-12-03 — full stream epoll ownership and local jumbo warning
+
+Retain ST-PERF-001 and ST-PERF-002, including the 128 KiB socket read limit.
+On Linux and Android, a full TCP splice keeps its epoll registration when
+its interests are temporarily empty. It uses an edge-triggered MOD until
+readiness is needed again and removes the entry on detach. ERR/HUP still
+reach a stalled stream. A socket error closes the splice promptly, while
+an orderly hangup with pending bytes leaves them available for delivery
+when the TUN window reopens. This behavior is scoped to full-stream splice.
+Retire this change when upstream preserves equivalent dormant ownership
+and passes the stalled-window reset, hangup, and descriptor regressions.
+
+Requesting local TCP jumbo frames produces one Go stack startup warning
+if no local TUN address is configured, the platform or device lacks the
+capability, or the Linux queue uses packet information or virtio/GSO
+headers. These queues continue using standard frames. The default-off
+configuration emits no warning.

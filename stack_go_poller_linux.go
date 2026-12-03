@@ -119,6 +119,7 @@ func (p *goPoller) wait(timeout time.Duration, events []goSocketEvent) (uint8, i
 				token:    uint32(event.Fd),
 				readable: event.Events&(unix.EPOLLIN|unix.EPOLLERR|unix.EPOLLHUP|unix.EPOLLRDHUP) != 0,
 				writable: event.Events&unix.EPOLLOUT != 0,
+				terminal: event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0,
 			}
 			socketCount++
 		}
@@ -139,16 +140,21 @@ func (p *goPoller) registerSocket(socket *goSocket, token uint32, interest uint8
 
 func (p *goPoller) updateSocket(socket *goSocket, interest uint8) error {
 	operation := unix.EPOLL_CTL_MOD
-	if interest == 0 {
+	events := goEpollEvents(interest)
+	if interest == 0 && socket.keepStreamRegistration {
+		// ERR/HUP remain reportable. Use an edge so a stalled stream
+		// with pending data cannot spin on a level-triggered hangup.
+		events = unix.EPOLLET
+	} else if interest == 0 {
 		operation = unix.EPOLL_CTL_DEL
 	} else if !socket.registered {
 		operation = unix.EPOLL_CTL_ADD
 	}
-	err := unix.EpollCtl(p.epollDescriptor, operation, socket.fd, &unix.EpollEvent{Events: goEpollEvents(interest), Fd: int32(socket.token)})
+	err := unix.EpollCtl(p.epollDescriptor, operation, socket.fd, &unix.EpollEvent{Events: events, Fd: int32(socket.token)})
 	if err != nil {
 		return E.Cause(err, "go: update socket interest")
 	}
-	socket.registered = interest != 0
+	socket.registered = interest != 0 || socket.keepStreamRegistration
 	return nil
 }
 

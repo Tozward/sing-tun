@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -20,6 +21,71 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+type localJumboStartupLogger struct {
+	logger.Logger
+	warnings []string
+}
+
+func (l *localJumboStartupLogger) Warn(args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprint(args...))
+}
+
+func TestGoLocalJumboStartupWarning(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+		address bool
+		queue   string
+		reason  string
+	}{
+		{name: "memory_tun", enabled: true, address: true, reason: "platform or TUN device"},
+		{name: "virtio_queue", enabled: true, address: true, queue: "virtio", reason: "virtio/GSO"},
+		{name: "no_address", enabled: true, queue: "plain", reason: "no local TUN address"},
+		{name: "off_by_default", address: true},
+		{name: "plain_tun", enabled: true, address: true, queue: "plain"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			device := NewMemoryTun(MemoryTunOptions{MTU: 1500})
+			t.Cleanup(func() { device.Close() })
+			options := Options{MTU: 1500}
+			if test.address {
+				options.Inet4Address = []netip.Prefix{netip.MustParsePrefix("198.18.0.1/30")}
+			}
+			output := &localJumboStartupLogger{Logger: logger.NOP()}
+			stack, err := NewGo(StackOptions{
+				Context: context.Background(), Tun: device, TunOptions: options,
+				Logger: output, TCPLocalJumbo: test.enabled,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.queue != "" {
+				factory := stack.queueFactory
+				stack.queueFactory = func(stack *Go) ([]goPlatformIO, error) {
+					queues, err := factory(stack)
+					for i, queue := range queues {
+						queues[i] = &localJumboTestIO{goPlatformIO: queue, capable: test.queue == "plain"}
+					}
+					return queues, err
+				}
+			}
+			if err := stack.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if err := stack.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if test.reason == "" {
+				if len(output.warnings) != 0 {
+					t.Fatalf("unexpected warnings: %v", output.warnings)
+				}
+			} else if len(output.warnings) != 1 || !strings.Contains(output.warnings[0], test.reason) {
+				t.Fatalf("expected one startup warning about %q, got %v", test.reason, output.warnings)
+			}
+		})
+	}
+}
 
 type localJumboTestFrame struct {
 	packet []byte

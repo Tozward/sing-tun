@@ -162,6 +162,7 @@ func (s *Go) Start() error {
 		s.dispatcher = NewForwardDispatcher(s.handler, &goWriteback{platformIO: queues[0]}, s.logger, uint32(s.mtu), s.udpNATOptions, s.icmpTimeout)
 	}
 	s.udpNats = udpNats
+	s.warnUnavailableLocalJumbo(queues)
 	if natCount > 1 {
 		s.directory.udpFlows = make(map[udpNatSessionKey]*GoPacketConn)
 	}
