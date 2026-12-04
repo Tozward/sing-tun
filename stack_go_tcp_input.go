@@ -665,7 +665,16 @@ func (e *goEngine) deliverInOrder(conn *GoConn, data []byte) {
 	if conn.receiveAvailable.Load() == conn.consumedTail.Load() {
 		target := conn.postedTarget.Load()
 		if target != nil && target != &goTargetFilled && conn.postedTarget.CompareAndSwap(target, &goTargetTaken) {
-			direct = copy(target.target, data)
+			if len(target.directVector) > 0 {
+				for _, part := range target.directVector {
+					direct += copy(part, data[direct:])
+					if direct == len(data) {
+						break
+					}
+				}
+			} else {
+				direct = copy(target.target, data)
+			}
 			target.filled = direct
 			taken = true
 		}

@@ -86,12 +86,12 @@ func startParkedReadVectorTest(t *testing.T, conn *GoConn, buffers [][]byte) <-c
 	return done
 }
 
-func TestGoReadVectorParkedFirstSlice(t *testing.T) {
+func TestGoReadVectorParkedAcrossSlices(t *testing.T) {
 	conn, _ := newLocalJumboTestConn(t, false, false)
 	first, second := make([]byte, 3), bytes.Repeat([]byte{0xfd}, 32)
 	done := startParkedReadVectorTest(t, conn, [][]byte{nil, first, nil, second})
-	if target := conn.postedTarget.Load(); target == nil || len(target.target) != len(first) {
-		t.Fatal("parked reader did not post only its first nonempty slice")
+	if target := conn.postedTarget.Load(); target == nil || len(target.directVector) != 3 {
+		t.Fatal("parked reader did not post its vector")
 	}
 	payload := []byte("direct and buffered")
 	conn.engine.deliverInOrder(conn, payload)
@@ -99,12 +99,51 @@ func TestGoReadVectorParkedFirstSlice(t *testing.T) {
 	if result.n != len(payload) || result.err != nil || !bytes.Equal(first, payload[:len(first)]) || !bytes.Equal(second[:len(payload)-len(first)], payload[len(first):]) {
 		t.Fatalf("vector did not combine posted and buffered data: %+v", result)
 	}
-	if conn.postedTarget.Load() != nil || conn.receiveTarget.target != nil || conn.receiveTarget.direct != nil {
+	if conn.receiveChain.held.Load() != 0 || conn.windowMessage.queued.Load() {
+		t.Fatal("directly delivered vector allocated slabs or queued a window update")
+	}
+	if conn.postedTarget.Load() != nil || conn.receiveTarget.target != nil || conn.receiveTarget.direct != nil || conn.receiveTarget.directVector != nil {
 		t.Fatal("returned vector was retained by the receive target")
 	}
 	conn.engine.deliverInOrder(conn, []byte("next packet"))
 	if !bytes.Equal(first, payload[:len(first)]) || !bytes.Equal(second[len(payload)-len(first):], bytes.Repeat([]byte{0xfd}, len(second)-len(payload)+len(first))) {
 		t.Fatal("later delivery changed borrowed caller memory")
+	}
+}
+
+func TestGoReadVectorDirectPrefixThenBufferedPacket(t *testing.T) {
+	conn, _ := newLocalJumboTestConn(t, false, false)
+	first, second, third := make([]byte, 2), make([]byte, 3), make([]byte, 5)
+	copy(first, "ab")
+	copy(second, "cde")
+	consumed := conn.consumedTail.Load()
+	conn.receiveNext = consumed + 5
+	conn.receiveAvailable.Store(conn.receiveNext)
+	conn.engine.deliverInOrder(conn, []byte("fghi"))
+	n := conn.consumeReadVector([][]byte{first, nil, second, {}, third}, consumed, conn.receiveAvailable.Load(), 5)
+	if n != 9 || string(first)+string(second)+string(third[:4]) != "abcdefghi" {
+		t.Fatalf("direct prefix plus buffered packet: n=%d first=%q second=%q third=%q", n, first, second, third)
+	}
+}
+
+func TestGoReadVectorParkedLargeDeliveryNoSlab(t *testing.T) {
+	conn, _ := newLocalJumboTestConn(t, false, false)
+	first, second, third := make([]byte, 8192), make([]byte, 8192), make([]byte, 8192)
+	payload := make([]byte, 20000)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	done := startParkedReadVectorTest(t, conn, [][]byte{first, nil, second, third})
+	conn.engine.deliverInOrder(conn, payload)
+	result := awaitReadVectorTestResult(t, done)
+	if result.n != len(payload) || result.err != nil || !bytes.Equal(first, payload[:8192]) || !bytes.Equal(second, payload[8192:16384]) || !bytes.Equal(third[:3616], payload[16384:]) {
+		t.Fatalf("direct large vector: %+v", result)
+	}
+	if conn.receiveChain.held.Load() != 0 || conn.windowMessage.queued.Load() {
+		t.Fatal("large direct vector allocated slab or queued window update")
+	}
+	if conn.receiveTarget.directVector != nil {
+		t.Fatal("large direct vector retained caller slices")
 	}
 }
 
@@ -120,7 +159,7 @@ func TestGoReadVectorDeadline(t *testing.T) {
 	if result.n != 0 || !errors.Is(result.err, os.ErrDeadlineExceeded) {
 		t.Fatalf("parked deadline: %+v", result)
 	}
-	if conn.postedTarget.Load() != nil || conn.receiveTarget.direct != nil {
+	if conn.postedTarget.Load() != nil || conn.receiveTarget.direct != nil || conn.receiveTarget.directVector != nil {
 		t.Fatal("deadline retained a caller slice")
 	}
 	conn.engine.deliverInOrder(conn, []byte("late"))
@@ -155,7 +194,7 @@ func TestGoReadVectorCloseWakesReader(t *testing.T) {
 			if result.n != 0 || !errors.Is(result.err, expected) {
 				t.Fatalf("closed reader: %+v, want %v", result, expected)
 			}
-			if conn.postedTarget.Load() != nil || conn.receiveTarget.direct != nil {
+			if conn.postedTarget.Load() != nil || conn.receiveTarget.direct != nil || conn.receiveTarget.directVector != nil {
 				t.Fatal("close retained a caller slice")
 			}
 		})

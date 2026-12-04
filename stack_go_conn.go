@@ -51,10 +51,11 @@ const (
 var errGoReset = E.Cause(syscall.ECONNRESET, "go: connection reset by peer")
 
 type goPostedReceive struct {
-	buffer *buf.Buffer
-	direct []byte
-	target []byte
-	filled int
+	buffer       *buf.Buffer
+	direct       []byte
+	directVector [][]byte
+	target       []byte
+	filled       int
 }
 
 var (
@@ -651,8 +652,10 @@ func (c *GoConn) parkReader() (bool, error) {
 	target.filled = 0
 	if target.buffer != nil {
 		target.target = target.buffer.FreeBytes()
-	} else {
+	} else if len(target.directVector) == 0 {
 		target.target = target.direct
+	} else {
+		target.target = nil
 	}
 	c.readSignal.drain()
 	c.postedTarget.Store(target)
@@ -687,6 +690,7 @@ func (c *GoConn) parkReader() (bool, error) {
 func (c *GoConn) claimTarget(target *goPostedReceive) bool {
 	if c.postedTarget.CompareAndSwap(target, nil) {
 		target.target = nil
+		target.directVector = nil
 		return false
 	}
 	for c.postedTarget.Load() != &goTargetFilled {
@@ -694,6 +698,7 @@ func (c *GoConn) claimTarget(target *goPostedReceive) bool {
 	}
 	c.postedTarget.Store(nil)
 	target.target = nil
+	target.directVector = nil
 	return true
 }
 

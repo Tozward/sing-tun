@@ -44,12 +44,13 @@ func (c *GoConn) readVectorLocked(buffers [][]byte) (int, error) {
 			return 0, err
 		}
 		c.receiveTarget.buffer = nil
-		c.receiveTarget.direct = buffers[0]
-		delivered, err := c.parkReader()
 		c.receiveTarget.direct = nil
+		c.receiveTarget.directVector = buffers
+		delivered, err := c.parkReader()
+		c.receiveTarget.directVector = nil
 		if delivered {
-			// The engine copied into the first slice directly. Any remainder of
-			// that delivery is already published in the receive chain.
+			// Directly delivered data may span multiple slices; any remainder
+			// is already published in the receive chain.
 			return c.consumeReadVector(buffers, consumed, c.receiveAvailable.Load(), c.receiveTarget.filled), nil
 		}
 		if err != nil {
@@ -61,8 +62,12 @@ func (c *GoConn) readVectorLocked(buffers [][]byte) (int, error) {
 func (c *GoConn) consumeReadVector(buffers [][]byte, consumed, available uint64, filled int) int {
 	total := filled
 	for _, buffer := range buffers {
+		if filled >= len(buffer) {
+			filled -= len(buffer)
+			continue
+		}
 		tail := consumed + uint64(total)
-		if tail == available {
+		if tail >= available {
 			break
 		}
 		remaining := buffer[filled:]
