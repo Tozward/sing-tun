@@ -404,3 +404,20 @@ if no local TUN address is configured, the platform or device lacks the
 capability, or the Linux queue uses packet information or virtio/GSO
 headers. These queues continue using standard frames. The default-off
 configuration emits no warning.
+
+## FIN receive-tail snapshot race — 2026-12-06
+
+The f1dd9d4d upstream receive paths can observe an empty receive snapshot,
+then observe a later FIN after the engine has published a final data segment.
+Returning EOF based on the newer FIN while retaining the older empty snapshot
+can hide queued tail bytes. The Xray fork's ReadVector path shares this logic.
+`receiveResult` now distinguishes explicit shutdown/errors from FIN/death with
+still-drainable queued data; Read, WaitReadBuffer and ReadVector recheck the
+available cursor after a non-terminal result before parking. Existing explicit
+CloseRead, error precedence, and dead FIN-linger drain policies remain in place;
+this does not change the existing priority of already buffered data within the
+read loops. Deterministic state and in-memory Write(37)+CloseWrite regressions
+cover the three paths. The state test fails against the pre-fix code, but does
+not establish that a particular CI failure used this interleaving. Retire this
+patch only after the upstream implementation prevents the same interleaving and
+all three read-path, shutdown/error, and FIN-linger regressions pass.

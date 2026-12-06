@@ -529,6 +529,9 @@ func (c *GoConn) waitReadBufferLocked() (*buf.Buffer, error) {
 		if result != nil {
 			return nil, result
 		}
+		if c.receiveAvailable.Load() > consumed {
+			continue
+		}
 		c.receiveTarget.buffer = c.readWaitOptions.NewBuffer()
 		delivered, parkErr := c.parkReader()
 		if delivered {
@@ -583,6 +586,9 @@ func (c *GoConn) readLocked(p []byte) (int, error) {
 		if result != nil {
 			return 0, result
 		}
+		if c.receiveAvailable.Load() > consumed {
+			continue
+		}
 		c.receiveTarget.buffer = nil
 		c.receiveTarget.direct = p
 		delivered, parkErr := c.parkReader()
@@ -616,7 +622,13 @@ func (c *GoConn) receiveResult() error {
 	if c.userClosed {
 		return net.ErrClosed
 	}
-	if c.readShut || c.finReceived || c.dead {
+	if c.readShut {
+		return io.EOF
+	}
+	if c.finReceived || c.dead {
+		if c.receiveAvailable.Load() > c.consumedTail.Load() && (!c.dead || (c.drainable && !c.released)) {
+			return nil
+		}
 		return io.EOF
 	}
 	return nil

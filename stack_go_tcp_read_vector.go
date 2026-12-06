@@ -43,6 +43,9 @@ func (c *GoConn) readVectorLocked(buffers [][]byte) (int, error) {
 		if err := c.receiveResult(); err != nil {
 			return 0, err
 		}
+		if c.receiveAvailable.Load() > consumed {
+			continue
+		}
 		c.receiveTarget.buffer = nil
 		c.receiveTarget.direct = nil
 		c.receiveTarget.directVector = buffers
