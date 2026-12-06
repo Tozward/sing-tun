@@ -17,6 +17,22 @@ type dormantSplicePoller struct {
 	poller goPoller
 }
 
+func TestGoDormantDownloadClosedCleanTerminal(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	conn := &GoConn{splice: &goSpliceStream{
+		socket:         goSocket{fd: fds[0], keepStreamRegistration: true},
+		downloadClosed: true,
+	}}
+	if !new(goEngine).handleDormantSpliceTerminal(conn) || conn.splice == nil {
+		t.Fatal("clean terminal event aborted an independently open upload")
+	}
+}
+
 func (p *dormantSplicePoller) registerSocket(socket *goSocket, token uint32, interest uint8) error {
 	return p.poller.registerSocket(socket, token, interest)
 }
@@ -30,7 +46,7 @@ func (p *dormantSplicePoller) unregisterSocket(socket *goSocket) {
 }
 
 func TestGoFullSpliceDormantTerminal(t *testing.T) {
-	for _, name := range []string{"reset", "hangup_with_queued_data"} {
+	for _, name := range []string{"reset", "download_closed_reset", "hangup_with_queued_data"} {
 		t.Run(name, func(t *testing.T) {
 			conn, base := newDownloadSpliceTestConn(t)
 			platform := &dormantSplicePoller{goPlatformIO: base}
@@ -60,7 +76,11 @@ func TestGoFullSpliceDormantTerminal(t *testing.T) {
 
 			payload := []byte("data pending at HUP")
 			var want error
-			if name == "reset" {
+			if name == "reset" || name == "download_closed_reset" {
+				if name == "download_closed_reset" {
+					splice.readStalled = false
+					splice.downloadClosed = true
+				}
 				want = unix.ECONNRESET
 				if err := peer.SetLinger(0); err != nil {
 					t.Fatal(err)

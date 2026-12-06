@@ -5,6 +5,7 @@ package dnsinfo
 /*
 #include <dlfcn.h>
 #include <notify.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <netinet/in.h>
@@ -57,6 +58,7 @@ typedef struct {
 
 static box_dns_config_t *(*box_dns_configuration_copy)(void);
 static void (*box_dns_configuration_free)(box_dns_config_t *);
+static pthread_once_t box_dnsinfo_once = PTHREAD_ONCE_INIT;
 
 static void box_reverse_string(char *s) {
 	size_t length = strlen(s);
@@ -67,16 +69,19 @@ static void box_reverse_string(char *s) {
 	}
 }
 
-static int box_dnsinfo_load(void) {
-	if (box_dns_configuration_copy != NULL && box_dns_configuration_free != NULL) {
-		return 1;
-	}
+static void box_dnsinfo_init(void) {
 	char copy_name[] = "ypoc_noitarugifnoc_snd";
 	char free_name[] = "eerf_noitarugifnoc_snd";
 	box_reverse_string(copy_name);
 	box_reverse_string(free_name);
 	box_dns_configuration_copy = (box_dns_config_t * (*)(void)) dlsym(RTLD_DEFAULT, copy_name);
 	box_dns_configuration_free = (void (*)(box_dns_config_t *))dlsym(RTLD_DEFAULT, free_name);
+}
+
+static int box_dnsinfo_load(void) {
+	if (pthread_once(&box_dnsinfo_once, box_dnsinfo_init) != 0) {
+		return 0;
+	}
 	return box_dns_configuration_copy != NULL && box_dns_configuration_free != NULL;
 }
 
@@ -96,19 +101,39 @@ static const char *box_dnsinfo_notify_key(void) {
 	return "com.apple.system.SystemConfiguration.dns_configuration";
 }
 
+static int32_t box_dnsinfo_default_count(box_dns_config_t *config) {
+	return config != NULL && config->resolver != NULL && config->n_resolver > 0 ? config->n_resolver : 0;
+}
+
+static int32_t box_dnsinfo_scoped_count(box_dns_config_t *config) {
+	return config != NULL && config->scoped_resolver != NULL && config->n_scoped_resolver > 0 ? config->n_scoped_resolver : 0;
+}
+
+static int32_t box_dnsinfo_nameserver_count(box_dns_resolver_t *resolver) {
+	return resolver != NULL && resolver->nameserver != NULL && resolver->n_nameserver > 0 ? resolver->n_nameserver : 0;
+}
+
+static int32_t box_dnsinfo_search_count(box_dns_resolver_t *resolver) {
+	return resolver != NULL && resolver->search != NULL && resolver->n_search > 0 ? resolver->n_search : 0;
+}
+
 static box_dns_resolver_t *box_dnsinfo_default_resolver(box_dns_config_t *config, int32_t index) {
+	if (config == NULL || config->n_resolver <= 0 || config->resolver == NULL || index < 0 || index >= config->n_resolver) return NULL;
 	return config->resolver[index];
 }
 
 static box_dns_resolver_t *box_dnsinfo_scoped_resolver(box_dns_config_t *config, int32_t index) {
+	if (config == NULL || config->n_scoped_resolver <= 0 || config->scoped_resolver == NULL || index < 0 || index >= config->n_scoped_resolver) return NULL;
 	return config->scoped_resolver[index];
 }
 
 static struct sockaddr *box_dnsinfo_nameserver(box_dns_resolver_t *resolver, int32_t index) {
+	if (resolver == NULL || resolver->n_nameserver <= 0 || resolver->nameserver == NULL || index < 0 || index >= resolver->n_nameserver) return NULL;
 	return resolver->nameserver[index];
 }
 
 static const char *box_dnsinfo_search_domain(box_dns_resolver_t *resolver, int32_t index) {
+	if (resolver == NULL || resolver->n_search <= 0 || resolver->search == NULL || index < 0 || index >= resolver->n_search) return NULL;
 	return resolver->search[index];
 }
 */
@@ -139,14 +164,14 @@ func Copy() *Configuration {
 	}
 	defer C.box_dnsinfo_free(rawConfig)
 	configuration := new(Configuration)
-	for i := C.int32_t(0); i < rawConfig.n_resolver; i++ {
+	for i, count := C.int32_t(0), C.box_dnsinfo_default_count(rawConfig); i < count; i++ {
 		rawResolver := C.box_dnsinfo_default_resolver(rawConfig, i)
 		if rawResolver == nil {
 			continue
 		}
 		configuration.Resolvers = append(configuration.Resolvers, parseResolver(rawResolver))
 	}
-	for i := C.int32_t(0); i < rawConfig.n_scoped_resolver; i++ {
+	for i, count := C.int32_t(0), C.box_dnsinfo_scoped_count(rawConfig); i < count; i++ {
 		rawResolver := C.box_dnsinfo_scoped_resolver(rawConfig, i)
 		if rawResolver == nil {
 			continue
@@ -167,7 +192,7 @@ func parseResolver(rawResolver *C.box_dns_resolver_t) Resolver {
 	if resolverPort == 0 {
 		resolverPort = 53
 	}
-	for i := C.int32_t(0); i < rawResolver.n_nameserver; i++ {
+	for i, count := C.int32_t(0), C.box_dnsinfo_nameserver_count(rawResolver); i < count; i++ {
 		rawSockaddr := C.box_dnsinfo_nameserver(rawResolver, i)
 		if rawSockaddr == nil {
 			continue
@@ -178,7 +203,7 @@ func parseResolver(rawResolver *C.box_dns_resolver_t) Resolver {
 		}
 		resolver.Servers = append(resolver.Servers, serverAddr)
 	}
-	for i := C.int32_t(0); i < rawResolver.n_search; i++ {
+	for i, count := C.int32_t(0), C.box_dnsinfo_search_count(rawResolver); i < count; i++ {
 		searchDomain := C.GoString(C.box_dnsinfo_search_domain(rawResolver, i))
 		if searchDomain == "" {
 			continue

@@ -11,7 +11,7 @@ func (s *goSocket) enableStreamPollRetention() {
 
 func (e *goEngine) handleDormantSpliceTerminal(conn *GoConn) bool {
 	splice := conn.splice
-	if splice == nil || !splice.socket.keepStreamRegistration || splice.interest != 0 || !splice.readStalled {
+	if splice == nil || !splice.socket.keepStreamRegistration || splice.interest != 0 || (!splice.readStalled && !splice.downloadClosed) {
 		return false
 	}
 	code, err := unix.GetsockoptInt(splice.socket.fd, unix.SOL_SOCKET, unix.SO_ERROR)
@@ -20,6 +20,9 @@ func (e *goEngine) handleDormantSpliceTerminal(conn *GoConn) bool {
 	}
 	if err != nil {
 		e.abortConn(conn, E.Cause(err, "go: dormant splice peer"))
+		return true
+	}
+	if splice.downloadClosed {
 		return true
 	}
 	// HUP may arrive with unread bytes. Preserve those bytes and let the

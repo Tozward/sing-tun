@@ -1033,7 +1033,7 @@ func (e *goEngine) packetSpliceRead(w *GoPacketConn) {
 			if splice.options.Offload != nil {
 				packetSource, err := splice.options.Offload.DecodePacket(buffer)
 				if err != nil {
-					e.packetSpliceClose(w, E.Cause(err, "go: decode packet"))
+					e.packetSpliceDecodeError(w, err)
 					return
 				}
 				destination = splice.mapDownload(packetSource.Unwrap())
@@ -1057,6 +1057,11 @@ func (e *goEngine) packetSpliceRead(w *GoPacketConn) {
 	if delivered {
 		natConn.service.cache.GetAndRefresh(natConn.key)
 	}
+}
+
+func (e *goEngine) packetSpliceDecodeError(w *GoPacketConn, err error) {
+	e.flushPacketFrames()
+	e.packetSpliceClose(w, E.Cause(err, "go: decode packet"))
 }
 
 func (e *goEngine) flushPacketUploads() {
